@@ -91,6 +91,22 @@ input { font: inherit; font-size: 17px; padding: 12px 14px; border-radius: 10px;
 .err { color: var(--bad); font-weight: 700; }
 .note { font-size: 13px; color: var(--muted); }
 .card { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 16px; display: flex; flex-direction: column; gap: 8px; }
+/* Invitations (administrateur) */
+dialog.inv { border: 1px solid var(--line); border-radius: 14px; background: var(--surface); color: var(--fg); padding: 20px;
+  width: min(480px, calc(100vw - 24px)); max-height: calc(100dvh - 24px); overflow-y: auto; }
+dialog.inv::backdrop { background: rgba(0, 0, 0, .45); }
+dialog.inv h2 { font-family: var(--f-display); font-size: 22px; margin: 0; }
+dialog.inv h3 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 20px 0 6px; }
+.inv-row { display: flex; gap: 8px; }
+.inv-row input { flex: 1; min-width: 0; }
+.inv-row .btn { align-self: stretch; }
+.inv-ok { color: var(--accent); font-weight: 700; }
+.inv-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.inv-list li { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-top: 1px solid var(--line); }
+.inv-list li:first-child { border-top: 0; }
+.inv-list .who { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.inv-list .who small { display: block; color: var(--muted); font-size: 12px; }
+.inv-end { display: flex; justify-content: flex-end; margin-top: 16px; }
 .spin { width: 22px; height: 22px; border-radius: 50%; border: 3px solid var(--line); border-top-color: var(--accent); animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .spin { animation-duration: 3s; } }
@@ -211,6 +227,7 @@ iframe { flex: 1; width: 100%; height: 100%; border: 0; display: block; backgrou
       <button type="button" id="bUpdate">Mettre à jour mes parties</button>
       <p class="menu-note" id="updNote" hidden></p>
       <button type="button" id="bTheme">Thème : auto</button>
+      <button type="button" id="bInvite" hidden>Inviter quelqu'un</button>
       <button type="button" id="bPseudo">Changer de pseudo</button>
       <button type="button" id="bOut">Déconnexion</button>
     </div>
@@ -343,10 +360,27 @@ iframe { flex: 1; width: 100%; height: 100%; border: 0; display: block; backgrou
   <div id="frames" hidden></div>
 </main>
 
+<dialog class="inv" id="dInvite" aria-labelledby="invTitle">
+  <h2 id="invTitle">Inviter quelqu'un</h2>
+  <form id="fInvite" novalidate style="margin-top:12px">
+    <label for="invEmail">Adresse e-mail de son compte Google</label>
+    <div class="inv-row">
+      <input id="invEmail" type="email" inputmode="email" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="120" placeholder="prenom.nom@gmail.com">
+      <button class="btn" id="bInviteOk" type="submit">Inviter</button>
+    </div>
+    <p class="note">La personne se connecte avec ce compte Google sur le site, puis choisit son pseudo chess.com.</p>
+    <p class="err" id="invErr" role="alert" hidden></p>
+    <p class="inv-ok" id="invOk" role="status" hidden></p>
+  </form>
+  <h3 id="invCount">Invitations</h3>
+  <ul class="inv-list" id="invList"></ul>
+  <div class="inv-end"><button class="btn ghost" id="bInviteClose" type="button">Fermer</button></div>
+</dialog>
+
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
 import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
-import { getFirestore, doc, getDoc, setDoc, updateDoc, onSnapshot, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+import { getFirestore, doc, getDoc, getDocs, setDoc, updateDoc, deleteDoc, collection, onSnapshot, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
 
 // Config web publique (non secrète) du projet analyse-echecs.
 const fb = initializeApp({
@@ -488,6 +522,7 @@ onAuthStateChanged(auth, async u => {
   $("me").hidden = !u;
   uid = u?.uid || null;
   $("bPseudo").hidden = !ADMINS.includes(uid);
+  $("bInvite").hidden = !ADMINS.includes(uid);
   $("pseudoLock").hidden = ADMINS.includes(uid);
   if (!u) return show("vLogin");
   loading("Chargement de ton profil…");
@@ -942,6 +977,59 @@ async function route(fromUpdate) {
   } catch (e) { if (seq === routeSeq) fail(e); }
 }
 window.addEventListener("hashchange", () => route(false));
+
+// ---------- Invitations (administrateur) ----------
+// invites/{adresse} : la règle Firestore n'accepte que le compte administrateur, une adresse en minuscules,
+// une note et la date du serveur. Les invitations par compte (invites/{uid}, python -m chessan.invite pseudo)
+// apparaissent aussi dans la liste.
+const MAIL = /^[a-z0-9._%+-]+@[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}$/;
+const invMsg = (id, t) => { $("invErr").hidden = $("invOk").hidden = true; if (t) { $(id).textContent = t; $(id).hidden = false; } };
+async function renderInvites() {
+  $("invList").innerHTML = '<li class="note">Chargement…</li>';
+  try {
+    const docs = (await getDocs(collection(db, "invites"))).docs
+      .map(d => ({ id: d.id, ...d.data() }))
+      .sort((a, b) => (b.created?.toMillis?.() ?? 0) - (a.created?.toMillis?.() ?? 0));
+    $("invCount").textContent = docs.length > 1 ? `${docs.length} invitations` : docs.length ? "1 invitation" : "Aucune invitation";
+    const esc = t => String(t ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+    $("invList").innerHTML = docs.map(d => `<li><span class="who">${d.id.includes("@") ? esc(d.id) : "Compte " + esc(d.id.length > 10 ? d.id.slice(0, 8) + "…" : d.id)}`
+      + `<small>${[d.note, d.created?.toDate ? "le " + d.created.toDate().toLocaleDateString("fr-FR", { day: "numeric", month: "long", year: "numeric" }) : ""].filter(Boolean).map(esc).join(" · ")}</small></span>`
+      + `<button class="link" type="button" data-id="${esc(d.id)}">Retirer</button></li>`).join("");
+  } catch (e) {
+    console.error(e);
+    $("invList").innerHTML = '<li class="err">Liste impossible à charger.</li>';
+  }
+}
+$("bInvite").addEventListener("click", () => {
+  $("me").open = false;
+  invMsg();
+  $("invEmail").value = "";
+  $("dInvite").showModal();
+  renderInvites();
+});
+$("bInviteClose").addEventListener("click", () => $("dInvite").close());
+$("dInvite").addEventListener("click", e => { if (e.target === $("dInvite")) $("dInvite").close(); });
+$("fInvite").addEventListener("submit", async e => {
+  e.preventDefault();
+  const email = $("invEmail").value.trim().toLowerCase();
+  if (!MAIL.test(email)) return invMsg("invErr", "Adresse e-mail invalide.");
+  $("bInviteOk").disabled = true;
+  try {
+    await setDoc(doc(db, "invites", email), { note: "", created: serverTimestamp() });
+    invMsg("invOk", `${email} est invité·e : la personne peut se connecter.`);
+    $("invEmail").value = "";
+    renderInvites();
+  } catch (err) {
+    console.error(err);
+    invMsg("invErr", err.code === "permission-denied" ? "Invitation refusée : seul le compte administrateur peut inviter." : "Invitation impossible pour l'instant, réessaie.");
+  } finally { $("bInviteOk").disabled = false; }
+});
+$("invList").addEventListener("click", async e => {
+  const b = e.target.closest("button[data-id]"); if (!b) return;
+  if (!confirm(`Retirer l'invitation de ${b.dataset.id} ? Un compte déjà inscrit garde son accès.`)) return;
+  try { await deleteDoc(doc(db, "invites", b.dataset.id)); invMsg(); renderInvites(); }
+  catch (err) { console.error(err); invMsg("invErr", "Retrait impossible pour l'instant."); }
+});
 </script>
 </body>
 </html>

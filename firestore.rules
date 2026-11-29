@@ -23,11 +23,18 @@ service cloud.firestore {
         || (myEmail() != null && exists(/databases/$(database)/documents/invites/$(myEmail())));
     }
 
-    // Invitations (créées par l'administrateur avec le SDK Admin) : chacun peut seulement
-    // vérifier la sienne.
+    // Invitations : chacun peut seulement vérifier la sienne. L'administrateur les gère depuis l'appli
+    // (menu du compte, « Inviter quelqu'un ») ou avec le SDK Admin (python -m chessan.invite).
+    // Depuis l'appli : une adresse e-mail en minuscules, une note facultative, la date du serveur.
     match /invites/{id} {
-      allow get: if signedIn() && (id == request.auth.uid || id == myEmail());
-      allow list, write: if false;
+      allow get: if signedIn() && (id == request.auth.uid || id == myEmail() || isAdmin());
+      allow list: if isAdmin();
+      allow create, update: if isAdmin()
+        && id == id.lower() && id.matches('^[a-z0-9._%+-]+@[a-z0-9-]+([.][a-z0-9-]+)*[.][a-z]{2,}$')
+        && request.resource.data.keys().hasOnly(['note', 'created'])
+        && request.resource.data.note is string && request.resource.data.note.size() <= 80
+        && request.resource.data.created == request.time;
+      allow delete: if isAdmin();
     }
 
     // Analyses publiées par le job (SDK Admin, qui ignore ces règles) : chacun ne lit que la sienne.

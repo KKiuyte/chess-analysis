@@ -48,6 +48,9 @@ ses exercices. La progression des exercices est gardée dans le compte.
 - **Dialogue page ↔ appli** : `window.chessApp` (progression des exercices, filtre demandé par « S'entraîner »,
   partie à ouvrir, dashboards disponibles, date de la visite précédente). Sans lui (GitHub Pages, claude.ai), les
   pages s'affichent en autonome, avec leur titre et leur bouton de thème.
+- **Accès sur invitation** : `invites/{adresse e-mail}` (ou `invites/{uid}`), exigé à la création du profil. Le compte
+  administrateur invite depuis l'appli (menu du compte, « Inviter quelqu'un » : ajouter, voir, retirer) ou avec
+  `python -m chessan.invite`. Retirer une invitation n'enlève pas l'accès d'un compte déjà inscrit.
 - **Firestore** : `players/{pseudo}` et `players/{pseudo}/pages/{id}` (écrits par l'étape `publish`),
   `users/{uid}` (pseudo choisi), `progress/{uid}` (exercices), `requests/{pseudo}` (analyses demandées, pas encore
   traitées automatiquement). Règles dans `firestore.rules`.

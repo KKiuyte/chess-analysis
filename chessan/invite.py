@@ -1,4 +1,5 @@
-"""Invitations à l'appli (accès sur invitation, voir firestore.rules).
+"""Invitations à l'appli (accès sur invitation, voir firestore.rules). Aussi possible depuis l'appli :
+menu du compte administrateur, « Inviter quelqu'un ».
 
     .venv/bin/python -m chessan.invite add prenom.nom@gmail.com [note]
     .venv/bin/python -m chessan.invite pseudo yoy008     # invite les comptes déjà inscrits avec ce pseudo
