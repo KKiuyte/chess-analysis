@@ -1,6 +1,7 @@
 # Données personnelles et volumineuses, régénérables
 /data/
 output/
+work/
 bin/
 .venv/
 __pycache__/

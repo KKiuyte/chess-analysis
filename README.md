@@ -59,6 +59,15 @@ ses exercices. La progression des exercices est gardée dans le compte.
   et écrit son avancement dans la demande. Base SQLite et cache chess.com de chaque joueur :
   `gs://analyse-echecs-data/players/<pseudo>.tar.gz`. Réglages des joueurs venus de l'appli : section `[app]` de
   `config.toml` (cadences, au plus 600 parties par cadence). Une relance au plus toutes les 6 h (règles Firestore).
+- **Serveur coordinateur « maison »** (`chessan/hote.py`, service `deploy/chessan-hote.service`) : s'il a donné
+  signe de vie depuis moins de 90 s (`workers/maison`), `lancerAnalyse` lui confie la demande (`runner: "maison"`)
+  au lieu de lancer Cloud Run — sauf demande d'un joueur pendant qu'il est occupé. Il exécute le même
+  `chessan.worker` (dossier de travail `work/`, vidé à chaque analyse) : seul pour les petits travaux (mises à jour,
+  moins de `cost_per_machine`), en coordinateur de machines Cloud Run d'appoint sinon ; pour un nouveau joueur,
+  elles sont lancées dès le départ et démarrent pendant la récupération des parties. Secours (`secoursAnalyse`,
+  toutes les 2 min) : une demande confiée à « maison » et pas prise part sur Cloud Run (tout de suite s'il est hors
+  ligne, après 5 min s'il est occupé ; la relance nocturne attend son tour). Clé : `secrets/analyse-job.json`
+  (compte `analyse-job`). Journal : `journalctl --user -u chessan-hote -f`.
 - **Bilan IA (Claude Opus 5.5)** : `chessan/bilan.py`. Pour chaque cadence d'au moins 50 parties, un dossier de faits
   Stockfish → un bilan court au format imposé (portrait, 2 points forts, 3 priorités avec entraînement dans l'appli,
   plan sur 2 semaines, objectifs), affiché en tête du dashboard à la place des conseils automatiques. Refait après

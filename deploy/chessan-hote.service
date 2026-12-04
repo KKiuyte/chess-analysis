@@ -1,0 +1,22 @@
+# Serveur coordinateur « maison » (chessan/hote.py). Installation (service utilisateur, linger actif) :
+#   mkdir -p ~/.config/systemd/user && cp deploy/chessan-hote.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now chessan-hote
+# Journal : journalctl --user -u chessan-hote -f
+[Unit]
+Description=Analyse d'échecs : serveur coordinateur « maison »
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=%h/chess-analysis
+Environment=CHESSAN_HOST=maison
+Environment=CHESSAN_WORKDIR=%h/chess-analysis/work
+Environment=GOOGLE_APPLICATION_CREDENTIALS=%h/chess-analysis/secrets/analyse-job.json
+Environment=ENGINE_NICE=10
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/chess-analysis/.venv/bin/python -m chessan.hote
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=default.target

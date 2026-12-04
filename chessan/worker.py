@@ -1,7 +1,8 @@
 """Analyse d'un pseudo demandée depuis l'appli, de la collecte à la publication.
 
-Tourne dans le job Cloud Run « analyse » (lancé par la Cloud Function quand
-requests/{pseudo} passe à « pending ») ou à la main sur la VM :
+Tourne sur le serveur « maison » (chessan/hote.py, quand la Cloud Function lui confie la
+demande), dans le job Cloud Run « analyse » (lancé par la Cloud Function quand « maison » ne
+répond pas) ou à la main :
 
     .venv/bin/python -m chessan.worker <pseudo>
 
@@ -16,19 +17,29 @@ Chaque machine, coordinatrice comprise, réserve le paquet suivant (création at
 claim-<i>), le traite, recommence : les machines rapides en font plus, celles qui démarrent
 tard moins, et tout finit ensemble. Un paquet réservé mais jamais rendu (machine plantée) est
 refait par la coordinatrice.
+
+Sur « maison » (variable CHESSAN_HOST), la coordinatrice est le serveur lui-même : toutes les
+machines Cloud Run sont des machines d'appoint. Pour un nouveau joueur, elles sont lancées dès
+le départ et démarrent pendant la récupération des parties sur chess.com (elles attendent la
+file d'attente, ou s'arrêtent si elle n'arrive pas). Dossier de travail : CHESSAN_WORKDIR,
+vidé pour le joueur à chaque analyse (comme un conteneur neuf sur Cloud Run).
 """
 import io
 import json
 import os
+import shutil
 import sys
 import tarfile
 import threading
 import time
 import traceback
+from pathlib import Path
 
 from . import analyze, bilan, collect, config, dashboard, db, exercises, publish
 
 REGION = "europe-west1"
+HOST = os.environ.get("CHESSAN_HOST")              # nom du serveur coordinateur (« maison »), sinon None
+SHARD_WAIT = 20 * 60                               # attente max de la file par une machine lancée d'avance (s)
 
 
 class Abandon(Exception):
@@ -79,8 +90,20 @@ def player_config(pseudo):
         cfg["max_games"] = cfg["app"]["max_games"]
     # Sur Cloud Run, os.cpu_count() ne reflète pas les cœurs alloués : le job fixe ENGINE_PROCESSES.
     cfg["engine"]["processes"] = int(os.environ.get("ENGINE_PROCESSES") or os.cpu_count() or 1)
-    cfg["engine"]["nice"] = 0
+    cfg["engine"]["nice"] = int(os.environ.get("ENGINE_NICE") or 0)
+    work = os.environ.get("CHESSAN_WORKDIR")
+    if work:
+        work = Path(work).expanduser()
+        cfg["db_path"] = work / "data" / pseudo / "chess.db"
+        cfg["raw_dir"] = work / "data" / pseudo / "raw"
+        cfg["out_dir"] = work / "output" / pseudo
     return cfg
+
+
+def fresh_workdir(cfg):
+    """Dossiers du joueur vidés : l'état vient tout entier du bucket, comme dans un conteneur neuf."""
+    for d in (cfg["db_path"].parent, cfg["out_dir"]):
+        shutil.rmtree(d, ignore_errors=True)
 
 
 class Progress:
@@ -109,12 +132,32 @@ def _session():
     return AuthorizedSession(creds)
 
 
-def machines_for(cfg, tasks):
-    """Nombre de machines : une par tranche de travail [app].cost_per_machine, au plus machines_max."""
-    if not os.environ.get("CLOUD_RUN_JOB"):
-        return 1
+def helpers_for(cfg, tasks):
+    """Machines Cloud Run d'appoint : une par tranche de travail [app].cost_per_machine, au plus machines_max
+    machines en tout. Sur Cloud Run, la coordinatrice compte pour une ; sur « maison », toutes sont en appoint
+    (le serveur fait seul les petits travaux : moins d'une tranche, quelques minutes)."""
     total = sum(analyze.cost(t) for t in tasks)
-    return max(1, min(cfg["app"]["machines_max"], int(total // cfg["app"]["cost_per_machine"])))
+    n = min(cfg["app"]["machines_max"], int(total // cfg["app"]["cost_per_machine"]))
+    if HOST:
+        return n
+    if not os.environ.get("CLOUD_RUN_JOB"):
+        return 0
+    return max(1, n) - 1
+
+
+def launch_helpers(pseudo, run_id, n):
+    """Lance n machines d'appoint (une exécution du job, n tâches) ; nom de l'exécution, ou None."""
+    try:
+        job = os.environ.get("CLOUD_RUN_JOB", "analyse")
+        r = _session().post(f"https://run.googleapis.com/v2/projects/analyse-echecs/locations/{REGION}/jobs/{job}:run",
+                            json={"overrides": {"containerOverrides": [{"args": ["--shard", pseudo, run_id]}],
+                                                "taskCount": n}})
+        r.raise_for_status()
+        return r.json()["metadata"]["name"]
+    except Exception:
+        traceback.print_exc()
+        print("Machines d'appoint indisponibles : tous les paquets sur cette machine", flush=True)
+        return None
 
 
 def chunks_of(tasks, size):
@@ -144,26 +187,22 @@ def _claim(bucket, run_id, i):
         return False
 
 
-def distributed(cfg, con, pseudo, tasks, machines, status):
+def distributed(cfg, con, pseudo, tasks, helpers, status, early=None):
+    """Analyse répartie. early : (run_id, exécution) des machines lancées d'avance, ou None."""
     bucket = _bucket(cfg)
-    run_id = f"{pseudo}-{int(time.time())}"
+    run_id = early[0] if early else f"{pseudo}-{int(time.time())}"
     chunks = chunks_of(tasks, cfg["app"]["chunk_cost"])
     for i, chunk in enumerate(chunks):
         bucket.blob(f"runs/{run_id}/chunk-{i}.json").upload_from_string(json.dumps(chunk))
     bucket.blob(f"runs/{run_id}/plan.json").upload_from_string(json.dumps({"chunks": len(chunks)}))
-    execution = None
-    try:
-        job = os.environ.get("CLOUD_RUN_JOB", "analyse")
-        r = _session().post(f"https://run.googleapis.com/v2/projects/analyse-echecs/locations/{REGION}/jobs/{job}:run",
-                            json={"overrides": {"containerOverrides": [{"args": ["--shard", pseudo, run_id]}],
-                                                "taskCount": machines - 1}})
-        r.raise_for_status()
-        execution = r.json()["metadata"]["name"]
-        print(f"Analyse répartie : {len(chunks)} paquets, {machines} machines (appoint : {execution.split('/')[-1]})", flush=True)
-    except Exception:
-        traceback.print_exc()
-        print("Machines d'appoint indisponibles : tous les paquets sur cette machine", flush=True)
-    status(machines=machines if execution else 1)
+    if early:
+        execution = early[1]
+    else:
+        execution = launch_helpers(pseudo, run_id, helpers)
+    if execution:
+        print(f"Analyse répartie : {len(chunks)} paquets, {helpers} machine(s) d'appoint "
+              f"({execution.split('/')[-1]})", flush=True)
+    status(machines=helpers + 1 if execution else 1)
 
     # La coordinatrice dépile la file comme les autres (et tout, si l'appoint n'a pas démarré).
     mine = set()
@@ -202,7 +241,14 @@ def run_shard(pseudo, run_id):
     pseudo = pseudo.lower()
     cfg = player_config(pseudo)
     bucket = _bucket(cfg)
-    n = json.loads(bucket.blob(f"runs/{run_id}/plan.json").download_as_bytes())["chunks"]
+    # Machine lancée d'avance (nouveau joueur, coordinatrice « maison ») : la file n'existe pas encore.
+    plan, limit = bucket.blob(f"runs/{run_id}/plan.json"), time.monotonic() + SHARD_WAIT
+    while not plan.exists():
+        if time.monotonic() > limit:
+            print("File d'attente jamais créée : arrêt", flush=True)
+            return
+        time.sleep(3)
+    n = json.loads(plan.download_as_bytes())["chunks"]
     progress = Progress(publish.client(cfg).collection("requests").document(pseudo))
     task = int(os.environ.get("CLOUD_RUN_TASK_INDEX", 0))
     done = 0
@@ -256,13 +302,24 @@ def run(pseudo):
     # pour ne pas retarder la prochaine mise à jour demandée par le joueur (6 h après « finished »).
     auto = bool((req.get().to_dict() or {}).get("auto"))
     fin = "autoFinished" if auto else "finished"
+    early = None                     # (run_id, exécution) des machines d'appoint lancées d'avance
 
     # Étapes (champ « stage ») : 0 récupération, 1 analyse Stockfish, 2 dashboards et exercices, 3 publication.
     try:
         status(status="running", stage=0, step="Récupération de tes parties sur chess.com", started=firestore.SERVER_TIMESTAMP,
                progress=None, progressDone=0, progressTotal=None, machines=None, exProgress=None,
                found=None, skipped=None, preview=None, error=None)
-        restore(cfg, pseudo)
+        if os.environ.get("CHESSAN_WORKDIR"):     # jamais sans dossier dédié : data/ sert au site local
+            fresh_workdir(cfg)
+        known = restore(cfg, pseudo)
+        if HOST and not known:
+            # Nouveau joueur : beaucoup de parties à analyser. Les machines d'appoint démarrent
+            # (30-60 s) pendant la récupération des parties, au lieu de l'attendre.
+            run_id = f"{pseudo}-{int(time.time())}"
+            execution = launch_helpers(pseudo, run_id, cfg["app"]["machines_max"])
+            if execution:
+                early = (run_id, execution)
+                print(f"Nouveau joueur : {cfg['app']['machines_max']} machine(s) d'appoint lancées d'avance", flush=True)
         con = db.connect(cfg["db_path"])
         before = con.execute("SELECT COUNT(*) FROM games").fetchone()[0]
         collect.ingest(cfg, con, collect.collect(cfg, con))
@@ -294,12 +351,16 @@ def run(pseudo):
             status(status="done", stage=4, step=None, **{fin: firestore.SERVER_TIMESTAMP})
             con.close()
             return
-        machines = machines_for(cfg, tasks)
+        helpers = helpers_for(cfg, tasks)
         status(stage=1, step="Analyse de tes parties par Stockfish", progressTotal=len(tasks), machines=1)
         progress = Progress(req)
         cfg["on_game"] = progress.add
-        if machines > 1:
-            distributed(cfg, con, pseudo, tasks, machines, status)
+        if early and tasks:
+            # Déjà lancées : elles prennent leur part, même si le travail s'avère petit.
+            distributed(cfg, con, pseudo, tasks, cfg["app"]["machines_max"], status, early)
+            early = None
+        elif helpers > 0:
+            distributed(cfg, con, pseudo, tasks, helpers, status)
         else:
             analyze.analyze(cfg, con, tasks)
         progress.flush()
@@ -365,6 +426,13 @@ def run(pseudo):
         status(status="error", error="L'analyse a échoué. Réessaie dans quelques minutes.",
                step=None, finished=firestore.SERVER_TIMESTAMP)
         sys.exit(1)
+    finally:
+        if early:
+            # Machines lancées d'avance mais pas de file (abandon, erreur, rien à analyser) : on les libère.
+            try:
+                _bucket(cfg).blob(f"runs/{early[0]}/plan.json").upload_from_string(json.dumps({"chunks": 0}))
+            except Exception:
+                traceback.print_exc()
 
 
 if __name__ == "__main__":

@@ -32,7 +32,10 @@ def client(cfg):
         key = Path(cfg["firebase"]["credentials"]).expanduser()
         if not key.is_absolute():
             key = cfg["root"] / key
-        if key.exists():
+        if os.environ.get("CHESSAN_HOST"):
+            # Serveur « maison » : identité du job (GOOGLE_APPLICATION_CREDENTIALS), comme sur Cloud Run.
+            app = firebase_admin.initialize_app(options={"projectId": "analyse-echecs"})
+        elif key.exists():
             app = firebase_admin.initialize_app(credentials.Certificate(str(key)))
         elif os.environ.get("CLOUD_RUN_JOB"):
             app = firebase_admin.initialize_app(options={"projectId": "analyse-echecs"})
