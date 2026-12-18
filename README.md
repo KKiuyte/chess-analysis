@@ -68,6 +68,10 @@ ses exercices. La progression des exercices est gardée dans le compte.
   toutes les 2 min) : une demande confiée à « maison » et pas prise part sur Cloud Run (tout de suite s'il est hors
   ligne, après 5 min s'il est occupé ; la relance nocturne attend son tour). Clé : `secrets/analyse-job.json`
   (compte `analyse-job`). Journal : `journalctl --user -u chessan-hote -f`.
+- **Fréquentation** : l'appli écrit `usage/{uid}/days/{AAAA-MM-JJ}` (visites séparées de 30 min, minutes actives,
+  onglets ouverts ; au plus une écriture par minute), lisible par l'administrateur seul.
+  `.venv/bin/python -m chessan.usage [jours] [pseudo]` : résumé par compte, ou détail jour par jour d'un pseudo
+  (avec les exercices faits, tirés de `progress/{uid}`).
 - **Bilan IA (Claude Opus 5.5)** : `chessan/bilan.py`. Pour chaque cadence d'au moins 50 parties, un dossier de faits
   Stockfish → un bilan court au format imposé (portrait, 2 points forts, 3 priorités avec entraînement dans l'appli,
   plan sur 2 semaines, objectifs), affiché en tête du dashboard à la place des conseils automatiques. Refait après

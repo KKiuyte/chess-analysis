@@ -346,7 +346,7 @@ iframe { flex: 1; width: 100%; height: 100%; border: 0; display: block; backgrou
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
 import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
-import { getFirestore, doc, getDoc, setDoc, updateDoc, onSnapshot, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+import { getFirestore, doc, getDoc, setDoc, updateDoc, onSnapshot, serverTimestamp, increment } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
 
 // Config web publique (non secrète) du projet analyse-echecs.
 const fb = initializeApp({
@@ -495,6 +495,7 @@ onAuthStateChanged(auth, async u => {
     const s = await getDoc(doc(db, "users", uid));
     pseudo = s.exists() ? s.data().pseudo : null;
     visitSince = pseudo ? trackVisit(s.data()) : null;
+    if (pseudo) usageStart();
     if (!pseudo && !ADMINS.includes(uid) && !(await isInvited(u))) {
       $("inviteMail").textContent = u.email || "";
       $("inviteMail").hidden = !u.email;
@@ -512,6 +513,51 @@ function trackVisit(ud) {
   updateDoc(doc(db, "users", uid), { seen: serverTimestamp(), lastVisit: ud.seen ?? null }).catch(e => console.error(e));
   return prev;
 }
+// ---------- Fréquentation ----------
+// usage/{uid}/days/{AAAA-MM-JJ} : visites (séparées d'au moins 30 min sans activité), minutes actives
+// (page visible et touchée, cliquée ou tapée dans les 2 dernières minutes), onglets ouverts.
+// Lu par l'administrateur seul (python -m chessan.usage). Écritures groupées : au plus une par minute.
+const IDLE_MS = 2 * 60e3, NEW_VISIT_MS = 30 * 60e3, ACTIVE_KEY = "derniere-activite";
+let usagePend = {}, lastInput = Date.now(), usageOn = false;
+const usageDay = () => new Date().toLocaleDateString("sv-SE");        // date locale, AAAA-MM-JJ
+function usageAdd(field) { usagePend[field] = (usagePend[field] || 0) + 1; }
+function usageFlush() {
+  if (!uid || !Object.keys(usagePend).length) return;
+  const data = { updated: serverTimestamp() }, tabs = {};
+  for (const [k, n] of Object.entries(usagePend)) k.startsWith("tab:") ? tabs[k.slice(4)] = increment(n) : data[k] = increment(n);
+  if (Object.keys(tabs).length) data.tabs = tabs;
+  usagePend = {};
+  setDoc(doc(db, "usage", uid, "days", usageDay()), data, { merge: true }).catch(e => console.error(e));
+}
+function usageSeen() {
+  // Nouvelle visite si rien depuis 30 min sur cet appareil.
+  let last = 0;
+  try { last = +localStorage.getItem(ACTIVE_KEY) || 0; } catch (e) {}
+  if (Date.now() - last > NEW_VISIT_MS) usageAdd("visits");
+  try { localStorage.setItem(ACTIVE_KEY, Date.now()); } catch (e) {}
+}
+function usageInput() { lastInput = Date.now(); }
+function usageListen(w) {
+  for (const ev of ["pointerdown", "keydown", "wheel", "touchstart", "scroll"]) w.addEventListener(ev, usageInput, { passive: true, capture: true });
+}
+function usageStart() {
+  lastInput = Date.now();
+  usageSeen();
+  if (usageOn) return;
+  usageOn = true;
+  usageListen(window);
+  setInterval(() => {
+    if (!uid || !pseudo || document.visibilityState !== "visible" || Date.now() - lastInput > IDLE_MS) return usageFlush();
+    usageAdd("minutes");
+    try { localStorage.setItem(ACTIVE_KEY, Date.now()); } catch (e) {}
+    usageFlush();
+  }, 60e3);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") return usageFlush();
+    if (uid && pseudo) { lastInput = Date.now(); usageSeen(); }
+  });
+}
+
 // Bandeaux déjà fermés (par appareil) : ils ne reviennent pas à chaque chargement.
 const closedKey = "bandeaux-fermes";
 const closed = () => { try { return JSON.parse(localStorage.getItem(closedKey) || "[]"); } catch (e) { return []; } };
@@ -899,6 +945,7 @@ function showFrame(id) {
   for (const [k, f] of frames) f.el.hidden = k !== id;
   current = id;
   show("frames");
+  if (changed && uid) usageAdd("tab:" + (isDash(id) ? "bilan" : id));
   // Le clavier suit l'onglet (flèches pendant une relecture, Entrée pour l'exercice suivant).
   if (changed) try { frames.get(id).el.contentWindow.focus(); } catch (e) {}
 }
@@ -936,6 +983,8 @@ async function route(fromUpdate) {
       // Une page srcdoc résout « #ancre » contre l'URL de l'appli : on fait défiler nous-mêmes.
       + "<script>document.addEventListener('click',e=>{const a=e.target.closest('a[href^=\"#\"]');if(!a)return;e.preventDefault();"
       + "const t=a.getAttribute('href').slice(1);t&&document.getElementById(t)?.scrollIntoView({behavior:'smooth'});});<\/script></body></html>";
+    // Les clics dans la page (iframe) ne remontent pas jusqu'à l'appli : on les écoute dedans.
+    el.addEventListener("load", () => { try { usageListen(el.contentWindow); } catch (e) {} });
     $("frames").appendChild(el);
     frames.set(id, { el, key });
     showFrame(id);

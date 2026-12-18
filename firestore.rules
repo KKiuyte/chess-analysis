@@ -61,6 +61,21 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // Fréquentation (appli : visites, minutes actives, onglets ouverts), une fiche par compte et par jour.
+    // Écrite par le compte lui-même, lue par l'administrateur seul (python -m chessan.usage).
+    match /usage/{uid}/days/{day} {
+      allow read: if isAdmin();
+      allow create, update: if signedIn() && request.auth.uid == uid
+        && day.matches('^20[0-9]{2}-[01][0-9]-[0-3][0-9]$')
+        && request.resource.data.keys().hasOnly(['visits', 'minutes', 'tabs', 'updated'])
+        && request.resource.data.updated == request.time
+        && request.resource.data.get('visits', 0) is int && request.resource.data.get('visits', 0) <= 1000
+        && request.resource.data.get('minutes', 0) is int && request.resource.data.get('minutes', 0) <= 1440
+        && request.resource.data.get('tabs', {}) is map
+        && request.resource.data.get('tabs', {}).keys().hasOnly(['bilan', 'exercises', 'games', 'repertoire']);
+      allow delete: if false;
+    }
+
     // Progression des exercices, propre à chaque compte.
     match /progress/{uid} {
       allow read, write: if signedIn() && request.auth.uid == uid;
